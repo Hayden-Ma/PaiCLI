@@ -74,26 +74,24 @@ public static int estimateTokens(String text) {
 
 消息列表的估算在这个基础上，再把工具调用参数、图片占用都算进去，每条消息额外加 4。它只是估算，精确值得用模型自己的 tokenizer。
 
-阈值变化比较大。旧版是“预算的 80%”，现在参考 Claude Code 的做法，给摘要输出和安全缓冲各留一块空间。
+阈值变化比较大。旧版是“预算的 80%”，现在只做一件事：给下一轮对话留 20k。
 
 ```java
 private static int autoCompactTriggerTokens(int window) {
     int safeWindow = Math.max(MIN_WINDOW, window);
-    int summaryReserve = Math.min(MAX_SUMMARY_OUTPUT_RESERVE_TOKENS, Math.max(1_000, safeWindow / 4));
-    int buffer = Math.min(AUTOCOMPACT_BUFFER_TOKENS, Math.max(1_000, safeWindow / 8));
-    int trigger = safeWindow - summaryReserve - buffer;
+    int trigger = safeWindow - NEXT_TURN_RESERVE_TOKENS;
     return Math.max(1_000, Math.min(safeWindow - 1, trigger));
 }
 ```
 
-大窗口预留 20000 给摘要输出、13000 做缓冲，小窗口按比例缩小。代入 PaiCLI 支持的几档窗口，结果见下表。
+摘要不用单独留空间：摘要请求是把旧消息渲染成文字、按 6 万字符一段单独发的，不占主对话窗口；压缩后的历史又一定比压缩前短（没变短就整体回滚）。要留的是下一轮的输入、输出和工具结果。代入 PaiCLI 支持的几档窗口，结果见下表。
 
 | 上下文窗口 | 典型模型 | 摘要阈值 | 旧工具结果清理阈值 |
 |---|---|---:|---:|
-| 128K | 默认值、FreeLLMAPI | 95,000 | 57,000 |
-| 200K | GLM-5.1 | 167,000 | 100,000 |
-| 256K | Kimi、Step | 223,000 | 100,000 |
-| 1M | DeepSeek V4、GLM-5.3、混元 Hy4 | 967,000 | 100,000 |
+| 128K | 默认值、FreeLLMAPI | 108,000 | 64,800 |
+| 200K | GLM-5.1 | 180,000 | 100,000 |
+| 256K | Kimi、Step | 236,000 | 100,000 |
+| 1M | DeepSeek V4、GLM-5.3、混元 Hy4 | 980,000 | 100,000 |
 
 表里第四列是下一节要讲的清理阈值，它总是低于摘要阈值，所以清理一定先于摘要发生。
 
@@ -158,7 +156,7 @@ public int triggerTokens(int compactionTriggerTokens) {
 
 第三档是摘要，也是唯一有损的一档。现在有两条路径，一条稳定的完整摘要，一条默认关闭的实验路径。
 
-完整摘要先找切点。它从后往前数 user 消息，自动压缩保留最近 3 个 user 消息开始的尾部，手动输入 `/compact` 只保留最近 1 个。切点一定落在 user 消息上，这样被压缩区里的工具调用和工具结果会整体进入摘要，尾部的配对也是完整的。
+完整摘要先找切点。它从末尾往前累计估算 token，累计到 20k 得到落点，再往末尾方向找第一个真实用户输入作为切点，自动压缩和手动 `/compact` 用的是同一条规则。切点一定落在真实 user 消息上，这样被压缩区里的工具调用和工具结果会整体进入摘要，尾部的配对也是完整的。
 
 切出来的旧消息先序列化成文本，按 60000 个字符切成连续片段。只有一段就直接摘要；有多段就每段先各自摘要，每段结果不能超过 8000 个字符，再按顺序逐层合并。以前超出部分是直接截断丢弃的，中间一大段对话就这么没了。
 

@@ -554,18 +554,16 @@ history.set(index, LlmClient.Message.tool(message.toolCallId(), placeholder(tool
 
 考察点：参数随模型自适应。
 
-源码位置：`src/main/java/com/paicli/context/ContextProfile.java:83-89`
+源码位置：`src/main/java/com/paicli/context/ContextProfile.java:83-87`
 
 关键代码：
 ```java
 int safeWindow = Math.max(MIN_WINDOW, window);
-int summaryReserve = Math.min(MAX_SUMMARY_OUTPUT_RESERVE_TOKENS, Math.max(1_000, safeWindow / 4));
-int buffer = Math.min(AUTOCOMPACT_BUFFER_TOKENS, Math.max(1_000, safeWindow / 8));
-int trigger = safeWindow - summaryReserve - buffer;
+int trigger = safeWindow - NEXT_TURN_RESERVE_TOKENS;
 return Math.max(1_000, Math.min(safeWindow - 1, trigger));
 ```
 
-参考答案：不用改。摘要阈值 = 窗口 − min(20k, 窗口/4) − min(13k, 窗口/8)，先给摘要的输出留空间，再留一段缓冲，窗口小的时候这两项按比例缩小。128K 窗口的摘要阈值是 95,000、清理线 57,000；1M 窗口的摘要阈值是 967,000、清理线封顶 100,000。所有参数都只是窗口大小的函数，没有“长上下文模式 / 短上下文模式”这种档位，切换模型后自动生效。记忆注入的上限也一样按窗口算：`max(500, min(5000, 窗口/200))`。
+参考答案：不用改。摘要阈值 = 窗口 − 20k，这 20k 留给下一轮对话的输入、输出和工具结果。128K 窗口的摘要阈值是 108,000、清理线 64,800；1M 窗口的摘要阈值是 980,000、清理线封顶 100,000。所有参数都只是窗口大小的函数，没有“长上下文模式 / 短上下文模式”这种档位，切换模型后自动生效。记忆注入的上限也一样按窗口算：`max(500, min(5000, 窗口/200))`。
 
 #### Q4: 摘要质量不好怎么办？会不会压缩完反而丢了关键信息？
 

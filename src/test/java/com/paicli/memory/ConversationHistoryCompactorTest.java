@@ -14,7 +14,7 @@ class ConversationHistoryCompactorTest {
 
     @Test
     void doesNothingWhenBelowTrigger() {
-        StubCompactor c = new StubCompactor("MOCK SUMMARY", 3);
+        StubCompactor c = new StubCompactor("MOCK SUMMARY");
         List<LlmClient.Message> history = new ArrayList<>();
         history.add(LlmClient.Message.system("system"));
         history.add(LlmClient.Message.user("hi"));
@@ -27,13 +27,14 @@ class ConversationHistoryCompactorTest {
     }
 
     @Test
-    void compactNowIgnoresTriggerAndKeepsRecentTurns() {
-        StubCompactor c = new StubCompactor("MANUAL SUMMARY", 2);
+    void compactNowKeepsTheLastTwentyThousandTokens() {
+        // 每条约 10k token：从末尾往前累计到 20k 落在 Q2，Q2 之前的四条交给摘要
+        StubCompactor c = new StubCompactor("MANUAL SUMMARY");
         List<LlmClient.Message> history = new ArrayList<>();
         history.add(LlmClient.Message.system("SYSTEM_PROMPT"));
         for (int i = 0; i < 3; i++) {
-            history.add(LlmClient.Message.user("Q" + i + longText(100)));
-            history.add(LlmClient.Message.assistant("A" + i + longText(100)));
+            history.add(LlmClient.Message.user("Q" + i + longText(40_000)));
+            history.add(LlmClient.Message.assistant("A" + i + longText(40_000)));
         }
 
         boolean compacted = c.compactNow(history).compacted();
@@ -46,76 +47,73 @@ class ConversationHistoryCompactorTest {
     }
 
     @Test
-    void doesNothingWhenUserTurnsTooFew() {
-        // 只有 2 个 user message，retainRecent=3，不应该压缩（即使 token 超阈值）
-        StubCompactor c = new StubCompactor("MOCK SUMMARY", 3);
+    void summarizesEverythingWhenNothingFallsOutsideTheRetainedTail() {
+        // 整段历史都落在 20k 保留量里：自动压缩改成整段压缩，否则下一轮迭代开头还会再触发
+        StubCompactor c = new StubCompactor("MOCK SUMMARY");
         List<LlmClient.Message> history = new ArrayList<>();
         history.add(LlmClient.Message.system("system"));
-        history.add(LlmClient.Message.user(longText(20_000)));
-        history.add(LlmClient.Message.assistant(longText(20_000)));
-        history.add(LlmClient.Message.user(longText(20_000)));
-        history.add(LlmClient.Message.assistant(longText(20_000)));
+        for (int i = 0; i < 2; i++) {
+            history.add(LlmClient.Message.user("Q" + i + longText(20_000)));
+            history.add(LlmClient.Message.assistant("A" + i + longText(20_000)));
+        }
 
-        boolean compacted = c.compactIfNeeded(history, 100).compacted();
+        ConversationHistoryCompactor.CompactionOutcome outcome = c.compactIfNeeded(history, 100);
 
-        assertFalse(compacted, "user turns 不够 retainRecent 时应跳过");
-        assertEquals(5, history.size());
-        assertEquals(0, c.summarizeCalls.get());
+        assertTrue(outcome.compacted());
+        assertEquals(1, c.summarizeCalls.get());
+        assertEquals(3, history.size());
+        assertEquals(0, outcome.retainedMessages());
     }
 
     @Test
-    void compactsOldRoundsAndKeepsRecentTurns() {
-        StubCompactor c = new StubCompactor("MOCK SUMMARY OF OLD CONTENT", 2);
+    void compactsOldRoundsAndKeepsRecentTail() {
+        StubCompactor c = new StubCompactor("MOCK SUMMARY OF OLD CONTENT");
         List<LlmClient.Message> history = new ArrayList<>();
         history.add(LlmClient.Message.system("SYSTEM_PROMPT"));
-        // 6 轮 user/assistant
+        // 6 轮 user/assistant，每条约 5k token
         for (int i = 0; i < 6; i++) {
-            history.add(LlmClient.Message.user("Q" + i + ": " + longText(5_000)));
-            history.add(LlmClient.Message.assistant("A" + i + ": " + longText(5_000)));
+            history.add(LlmClient.Message.user("Q" + i + ": " + longText(20_000)));
+            history.add(LlmClient.Message.assistant("A" + i + ": " + longText(20_000)));
         }
 
-        boolean compacted = c.compactIfNeeded(history, 100).compacted();
+        boolean compacted = c.compactIfNeeded(history, 40_000).compacted();
 
         assertTrue(compacted);
         assertEquals(1, c.summarizeCalls.get());
 
-        // 重建后结构：[system] + [user(摘要)] + [assistant(确认)] + [保留的 retainRecent=2 个 user 起算的尾部]
-        // 即 1 + 1 + 1 + (2 个 user × 2 行 = 4 条) = 7 条
+        // 重建后结构：[system] + [user(摘要)] + [assistant(确认)] + [保留的尾部 Q4/A4/Q5/A5]
         assertEquals(7, history.size());
         assertEquals("system", history.get(0).role());
         assertEquals("user", history.get(1).role());
         assertTrue(history.get(1).content().contains("已压缩的历史对话摘要"));
         assertTrue(history.get(1).content().contains("MOCK SUMMARY OF OLD CONTENT"));
         assertEquals("assistant", history.get(2).role());
-
-        // 保留的最后两个 user message 仍是 Q4 / Q5（不是 Q3）
         assertTrue(history.get(3).content().startsWith("Q4"));
         assertTrue(history.get(5).content().startsWith("Q5"));
     }
 
     @Test
     void compactionOutcomeCarriesSummaryAndRetainedTail() {
-        StubCompactor c = new StubCompactor("MOCK SUMMARY OF OLD CONTENT", 2);
+        StubCompactor c = new StubCompactor("MOCK SUMMARY OF OLD CONTENT");
         List<LlmClient.Message> history = new ArrayList<>();
         history.add(LlmClient.Message.system("SYSTEM_PROMPT"));
         for (int i = 0; i < 6; i++) {
-            history.add(LlmClient.Message.user("Q" + i + ": " + longText(5_000)));
-            history.add(LlmClient.Message.assistant("A" + i + ": " + longText(5_000)));
+            history.add(LlmClient.Message.user("Q" + i + ": " + longText(20_000)));
+            history.add(LlmClient.Message.assistant("A" + i + ": " + longText(20_000)));
         }
 
-        ConversationHistoryCompactor.CompactionOutcome outcome = c.compactIfNeeded(history, 100);
+        ConversationHistoryCompactor.CompactionOutcome outcome = c.compactIfNeeded(history, 40_000);
 
         assertTrue(outcome.compacted());
         assertEquals(ConversationHistoryCompactor.SUMMARY_PREFIX + "MOCK SUMMARY OF OLD CONTENT",
                 outcome.summaryMessage());
         assertEquals(outcome.summaryMessage(), history.get(1).content());
-        // retainRecent=2，保留 Q4/A4/Q5/A5 共 4 条尾部消息
         assertEquals(4, outcome.retainedMessages());
     }
 
     @Test
     void notCompactedOutcomeIsEmpty() {
-        StubCompactor c = new StubCompactor("MOCK", 3);
+        StubCompactor c = new StubCompactor("MOCK");
         List<LlmClient.Message> history = new ArrayList<>();
         history.add(LlmClient.Message.system("S"));
         history.add(LlmClient.Message.user("hi"));
@@ -128,49 +126,38 @@ class ConversationHistoryCompactorTest {
     }
 
     @Test
-    void preservesToolCallPairAtSplitBoundary() {
-        // 故意构造一个尾部带 tool_call/tool_result 的形态，验证不会被切断
-        StubCompactor c = new StubCompactor("SUMMARY", 2);
+    void keepsToolCallPairTogetherWhenLandingInsideToolResult() {
+        // 落点落在一条超大的 tool 结果上：向后找第一个真实用户输入，
+        // assistant(tool_call) 和它的 tool 结果必须一起进摘要，不能被切开
+        StubCompactor c = new StubCompactor("SUMMARY");
         List<LlmClient.Message> history = new ArrayList<>();
         history.add(LlmClient.Message.system("S"));
-        // 旧轮次（应当被压缩）
-        history.add(LlmClient.Message.user("OldQ1: " + longText(3_000)));
+        history.add(LlmClient.Message.user("OldQ1: " + longText(40_000)));
         history.add(LlmClient.Message.assistant("OldA1"));
-        history.add(LlmClient.Message.user("OldQ2"));
-        history.add(LlmClient.Message.assistant("OldA2"));
-        // 保留的最近两轮，每轮带 tool_call
         history.add(LlmClient.Message.user("RecentQ1"));
-        List<LlmClient.ToolCall> tcs1 = List.of(new LlmClient.ToolCall("c1",
+        List<LlmClient.ToolCall> tcs = List.of(new LlmClient.ToolCall("c1",
                 new LlmClient.ToolCall.Function("read_file", "{\"path\":\"a\"}")));
-        history.add(LlmClient.Message.assistant(null, null, tcs1));
-        history.add(new LlmClient.Message("tool", "file content", null, null, "c1"));
+        history.add(LlmClient.Message.assistant(null, null, tcs));
+        history.add(new LlmClient.Message("tool", longText(80_000), null, null, "c1"));
         history.add(LlmClient.Message.assistant("done1"));
         history.add(LlmClient.Message.user("RecentQ2"));
         history.add(LlmClient.Message.assistant("RecentA2"));
 
-        boolean compacted = c.compactIfNeeded(history, 100).compacted();
+        boolean compacted = c.compactIfNeeded(history, 20_000).compacted();
 
         assertTrue(compacted);
-        // 找到摘要后的第一个 user
-        int firstUserAfterSummary = -1;
-        for (int i = 0; i < history.size(); i++) {
-            if ("user".equals(history.get(i).role())
-                    && !history.get(i).content().contains("已压缩的历史对话摘要")) {
-                firstUserAfterSummary = i;
-                break;
-            }
-        }
-        assertTrue(firstUserAfterSummary > 0);
-        // splitIdx 必然落在 user 边界，紧随的 assistant(tool_call) 和 tool 配对应该完整保留
-        assertEquals("RecentQ1", history.get(firstUserAfterSummary).content());
-        assertEquals("assistant", history.get(firstUserAfterSummary + 1).role());
-        assertNotNull(history.get(firstUserAfterSummary + 1).toolCalls());
-        assertEquals("tool", history.get(firstUserAfterSummary + 2).role());
+        assertEquals(5, history.size());
+        assertTrue(history.get(3).content().startsWith("RecentQ2"));
+        assertTrue(c.summarized.stream().anyMatch(m -> m.toolCalls() != null && !m.toolCalls().isEmpty()));
+        assertTrue(c.summarized.stream()
+                .anyMatch(m -> "tool".equals(m.role()) && "c1".equals(m.toolCallId())));
+        assertTrue(history.stream().noneMatch(m -> m.toolCalls() != null && !m.toolCalls().isEmpty()),
+                "保留的尾巴里不应留下落单的 tool_call");
     }
 
     @Test
     void emptySummaryAbortsCompaction() {
-        StubCompactor c = new StubCompactor("", 2);
+        StubCompactor c = new StubCompactor("");
         List<LlmClient.Message> history = new ArrayList<>();
         history.add(LlmClient.Message.system("S"));
         for (int i = 0; i < 5; i++) {
@@ -187,12 +174,12 @@ class ConversationHistoryCompactorTest {
 
     @Test
     void summaryThatIsLongerThanOriginalKeepsHistoryIntact() {
-        StubCompactor c = new StubCompactor(longText(10_000), 1);
+        StubCompactor c = new StubCompactor(longText(200_000));
         List<LlmClient.Message> history = new ArrayList<>();
         history.add(LlmClient.Message.system("S"));
         for (int i = 0; i < 3; i++) {
-            history.add(LlmClient.Message.user("Q" + i));
-            history.add(LlmClient.Message.assistant("A" + i));
+            history.add(LlmClient.Message.user("Q" + i + longText(40_000)));
+            history.add(LlmClient.Message.assistant("A" + i + longText(40_000)));
         }
         List<LlmClient.Message> before = List.copyOf(history);
 
@@ -202,7 +189,7 @@ class ConversationHistoryCompactorTest {
 
     @Test
     void llmFailureDoesNotCorruptHistory() {
-        StubCompactor c = new StubCompactor(null, 2) {
+        StubCompactor c = new StubCompactor(null) {
             @Override
             protected String summarize(List<LlmClient.Message> messages) throws IOException {
                 summarizeCalls.incrementAndGet();
@@ -274,7 +261,7 @@ class ConversationHistoryCompactorTest {
     @Test
     void rejectsUnstructuredSummaryWithoutChangingHistory() {
         RecordingClient client = new RecordingClient(true);
-        ConversationHistoryCompactor compactor = new ConversationHistoryCompactor(client, 1);
+        ConversationHistoryCompactor compactor = new ConversationHistoryCompactor(client);
         List<LlmClient.Message> history = new ArrayList<>();
         history.add(LlmClient.Message.system("SYSTEM"));
         for (int i = 0; i < 3; i++) {
@@ -346,16 +333,18 @@ class ConversationHistoryCompactorTest {
     /** 测试用 stub：summarize 返回固定字符串，避免真实 LLM 依赖。 */
     private static class StubCompactor extends ConversationHistoryCompactor {
         final AtomicInteger summarizeCalls = new AtomicInteger();
+        final List<LlmClient.Message> summarized = new ArrayList<>();
         private final String mockSummary;
 
-        StubCompactor(String mockSummary, int retainRecent) {
-            super(null, retainRecent);
+        StubCompactor(String mockSummary) {
+            super(null);
             this.mockSummary = mockSummary;
         }
 
         @Override
         protected String summarize(List<LlmClient.Message> messages) throws IOException {
             summarizeCalls.incrementAndGet();
+            summarized.addAll(messages);
             return mockSummary;
         }
     }

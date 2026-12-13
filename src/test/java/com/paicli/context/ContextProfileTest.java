@@ -9,7 +9,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * 验证 ContextProfile 的派生公式。
  *
- * 设计原则：没有"长 / 短模式"分档，压缩阈值按模型窗口预留摘要输出和自动压缩缓冲。
+ * 设计原则：没有"长 / 短模式"分档，压缩阈值 = 窗口 - 20k，这 20k 留给下一轮对话。
  */
 class ContextProfileTest {
 
@@ -18,8 +18,8 @@ class ContextProfileTest {
         ContextProfile profile = ContextProfile.from(new GLMClient("test-key"));
 
         assertEquals(200_000, profile.maxContextWindow());
-        assertEquals(0.835, profile.compressionTriggerRatio(), 0.001);
-        assertEquals(167_000, profile.compressionTriggerTokens());          // 200k - 20k - 13k
+        assertEquals(0.9, profile.compressionTriggerRatio(), 0.001);
+        assertEquals(180_000, profile.compressionTriggerTokens());          // 200k - 20k
         assertTrue(profile.mcpResourceIndexEnabled());                      // window ≥ 32k
         assertTrue(profile.promptCachingSupported());
     }
@@ -29,7 +29,7 @@ class ContextProfileTest {
         ContextProfile profile = ContextProfile.from(new DeepSeekClient("test-key"));
 
         assertEquals(1_000_000, profile.maxContextWindow());
-        assertEquals(967_000, profile.compressionTriggerTokens());          // 1M - 20k - 13k
+        assertEquals(980_000, profile.compressionTriggerTokens());          // 1M - 20k
         assertEquals("automatic-prefix-cache", profile.promptCacheMode());
         assertTrue(profile.mcpResourceIndexEnabled());
     }
@@ -58,14 +58,14 @@ class ContextProfileTest {
         ContextProfile profile = ContextProfile.custom(128_000);
 
         assertEquals(128_000, profile.maxContextWindow());
-        assertEquals(95_000, profile.compressionTriggerTokens());           // 128k - 20k - 13k
+        assertEquals(108_000, profile.compressionTriggerTokens());          // 128k - 20k
     }
 
     @Test
     void nullClientFallsBackToReasonableDefault() {
         ContextProfile profile = ContextProfile.from(null);
         assertEquals(128_000, profile.maxContextWindow());
-        assertEquals(95_000, profile.compressionTriggerTokens());
+        assertEquals(108_000, profile.compressionTriggerTokens());
         assertFalse(profile.promptCachingSupported());
     }
 }

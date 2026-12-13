@@ -315,7 +315,7 @@ class TeamExecutionObservationTest {
     }
 
     @Test void nativeFullCompactionMarksUnsupportedScopeBeforeSummaryAndInvalidatesInputIndex() throws Exception {
-        String toolText = "COMPACTION_TOOL_PRIVATE_甲" + "界".repeat(6_000);
+        String toolText = "COMPACTION_TOOL_PRIVATE_甲" + "界".repeat(10_000);
         String summary = """
                 ## 当前目标与成功条件
                 COMPACTION_SUMMARY_PRIVATE_乙：完成离线任务。
@@ -353,7 +353,9 @@ class TeamExecutionObservationTest {
             }
         };
         var orchestrator = observed(client, registry, events::add);
-        registry.setContextProfile(ContextProfile.custom(8_000));
+        // 窗口 31k：触发阈值 11k，第一轮不触发，三条工具结果加进去后触发；保留量 20k 落在工具结果上，
+        // 切分点向后落到第一条图片消息，三张图原样留在尾巴里
+        registry.setContextProfile(ContextProfile.custom(31_000));
         assertTrue(orchestrator.runExplicitTask(GOAL, GOAL).contains("compacted-worker-result"));
         assertEquals(5, script.requests.size()); assertEquals(1, summaryEventCursors.size());
         var compacted = only(events, HistoryCompacted.class);

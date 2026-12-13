@@ -93,7 +93,8 @@ class LoadSkillSameTurnTest {
         QueueClient llm = new QueueClient(List.of(
                 loadSkillCall("call-1"),
                 answer("第一轮完成"),
-                answer("第二轮完成"),
+                // 手动压缩保留最近 20k token，最后一轮得超过 20k 才有东西可压
+                answer("第二轮完成 " + "x".repeat(80_000)),
                 answer("## 当前目标与成功条件\n读文章\n## 用户要求与已确认决定\n无\n"
                         + "## 已完成工作及证据\n已读\n## 未解决问题与下一步\n无"),
                 loadSkillCall("call-2"),

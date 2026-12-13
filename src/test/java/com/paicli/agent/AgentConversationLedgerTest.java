@@ -85,7 +85,8 @@ class AgentConversationLedgerTest {
                 """;
         QueueClient llm = new QueueClient(List.of(
                 new LlmClient.ChatResponse("assistant", "answer-1", "reason-1", null, 10, 2),
-                new LlmClient.ChatResponse("assistant", "answer-2", "reason-2", null, 10, 2),
+                // 手动压缩保留最近 20k token，最后一轮得超过 20k 才有东西可压
+                new LlmClient.ChatResponse("assistant", "answer-2 " + "x".repeat(80_000), "reason-2", null, 10, 2),
                 new LlmClient.ChatResponse("assistant", summary, null, null, 10, 2),
                 new LlmClient.ChatResponse("assistant", "answer-3", null, null, 10, 2)
         ));

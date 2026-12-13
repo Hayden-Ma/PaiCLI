@@ -123,7 +123,7 @@ stdio 的 stdout 按行处理：不是 JSON 的行（server 往 stdout 打的日
 - GLM-5.3-Flash: 1M / GLM-5.1: 200k / DeepSeek Flash / V4 Pro: 1M / 混元 Hy4 preview: 1M / Agnes: 1M / StepFun: 256k / Kimi K2.6: 256k / FreeLLMAPI: 128k
 - 大窗口模型仍开启自动摘要；window ≥ 32k 时可以注入 MCP resource 索引，但精确定位代码仍优先实时 glob/grep/read
 - prompt caching：声明是否支持，并解析返回里的缓存命中用量（cached usage）
-- 自动压缩阈值按 Claude Code 的做法预留空间：`maxContextWindow - min(20k, window/4) - min(13k, window/8)`；200k 窗口约 167k 时触发，1M 窗口约 967k 时触发，小窗口的预留空间按比例缩小。
+- 自动压缩阈值 = `maxContextWindow - 20k`：当前估算上下文离窗口不足 20k 就压缩，这 20k 留给下一轮对话的输入、输出和工具结果；200k 窗口 180k 触发，1M 窗口 980k 触发，32k 窗口 12k 触发（窗口比 20k 还小时夹到下限 1000）。
 
 ### Memory 系统
 
@@ -135,9 +135,9 @@ stdio 的 stdout 按行处理：不是 JSON 的行（server 往 stdout 打的日
   - `Result.clearedToolResults` 记录清理条数，ReAct 会打印 🧹 提示；三条路径都会往会话记录里追加一条 `strategy=tool_result_clearing` 的 compaction 事件；`/context` 会显示清理阈值。
 - 摘要阶段有两条路径：
   1. `PAICLI_SESSION_MEMORY_COMPACTION_ENABLED=true` 时，`SessionMemoryCompactor` 在到达阈值前就在后台为每份 history 单独维护一份增量会话摘要，到阈值后优先用这份摘要，并保留最近的原始消息。
-  2. 摘要还没准备好、摘要对应的切分位置在当前历史里已找不到、压缩后仍超阈值，或功能关闭时，退回 `ConversationHistoryCompactor` 做完整摘要。旧历史超过单次 60000 字符的输入时，按顺序分段摘要，再把各段摘要逐层合并；最终必须包含目标、用户要求、已完成证据、未解决事项四个栏目，格式不对会重新整理一次，仍不对就保持原 history 不动。原始消息仍从 user 消息处切开，最近几轮原样保留。
+  2. 摘要还没准备好、摘要对应的切分位置在当前历史里已找不到、压缩后仍超阈值，或功能关闭时，退回 `ConversationHistoryCompactor` 做完整摘要。旧历史超过单次 60000 字符的输入时，按顺序分段摘要，再把各段摘要逐层合并；最终必须包含目标、用户要求、已完成证据、未解决事项四个栏目，格式不对会重新整理一次，仍不对就保持原 history 不动。原始消息仍从真实 user 消息处切开，保留最近 20k token 的尾部：从末尾往前累计到 20k 得到落点，再往末尾方向找第一个真实用户输入作为切分点；自动压缩后仍 ≥ 阈值时改成整段压缩。
 - 两条路径都在 user 消息处切开，直接原地重建真实的 conversationHistory；Plan 并行任务和 Team worker 各自的预计算状态互不影响。
-- ReAct、Plan、SubAgent 都接入同一个协调器；`/compact` 总是走稳定的完整摘要路径，并保留最近 1 个 user 轮次。
+- ReAct、Plan、SubAgent 都接入同一个协调器；`/compact` 总是走稳定的完整摘要路径，保留规则和自动压缩一样（最近 20k token），整段历史不到 20k 时没什么可压的，直接不压。
 - `ConversationLedger` 和可变的 conversationHistory 是分开的：默认 CLI 的 ReAct、Plan、Team（含 planner / worker / reviewer）共用一个只追加的 JSONL 文件。每行带 schemaVersion、sessionId、sequence、timestamp、event、mode、actor、source，并保存完整的 `LlmClient.Message`；最终回复的 reasoning 也只在会话记录里完整保存，不影响发给 provider 的对话内容
 - `/clear`、裁剪历史图片数据、压缩 conversationHistory 时，只能往会话记录里追加一条说明记录，不能覆盖或删除里面的旧行。原始工具参数、工具结果和图片数据可能含敏感信息；POSIX 下 `history/raw` 目录权限为 0700，记录文件为 0600
 - `/resume`（`SessionResume` + `ResumeCommandHandler`）：CLI 启动时写一条 `session_start` 事件记下项目路径，列表只显示当前项目的 CLI 会话（无界面任务、微信、评测、Lanterna TUI 不写这个事件，所以不会出现在列表里）。还原只看 `mode=react`：按顺序重放 `actor=agent` 的非 system 消息，遇到 `history_clear` 就清空，遇到 `view_checkpoint` 就整体替换；最终回答去掉 reasoning、图片换成文字说明，最后一个完整回答之后的消息（没跑完的那一轮）丢弃。压缩、旧工具结果清理和恢复都会原地改写 conversationHistory，所以 `Agent` 在这些操作后写一条 `view_checkpoint`（metadata.messages 是不含 system 的完整对话，不存图片数据）；以后新增任何原地改写 conversationHistory 的地方，都要同样写检查点，否则恢复出来的对话和模型当时看到的不一致。恢复后会根据对话里的 web、浏览器、MCP、curl 调用重新标记外部内容，继续暂停自动写记忆
@@ -575,7 +575,7 @@ Agnes 的 provider 名为 `agnes`，默认 Base URL 是 `https://apihub.agnes-ai
 - inline 模式用 JLine 4 的 LineReader 编辑能力，默认提示符是 `* `，右侧提示显示 `message / @path / @image`。
 - 默认 CLI 启动时先 `Renderer.start()` 并初始化底部状态区；inline 首屏不要在 `readLine` 之前直接写 stdout，而是通过 `InlineRenderer.installStartupScreen(...)` 挂到 `LineReader.CALLBACK_INIT` 上，第一次进入输入时用 `printAbove` 一次性显示完整的 Banner 和提示，免得 logo 在 LineReader 第一次重绘时被滚出可见区域。
 - `BottomStatusBar` 是由 JLine `Status` 管理的底部状态区：滚动区域和状态行位置由 JLine 维护，不再手写 `\n` / `moveUp` / `CLEAR_TO_EOS` 清屏。输入时会把 LineReader 的光标放到状态区上方一行，让 `*` 输入行和 Status 都在底部；状态区分两层：上层是模式 + MCP/Skill 摘要，下层是 Auto Model / model / phase / ctx 百分比与 token / cost / elapsed / cwd。关键字段可以用适度的 JLine `AttributedString` 彩色样式突出，但纯文本格式和宽度裁剪逻辑要保持稳定。`ctx` 表示当前仍会带进下一轮请求的上下文估算；`in/out/cache` 表示最近一次任务的 LLM 调用统计，两者不要混用。
-- 普通任务和斜杠命令提交后，`Main` 会把这轮的原始输入用暗色整行块写回 transcript：输入时左提示仍是 `* `，提交后的回显左提示改成 `>`；单行输入只占一行，不额外加空行。普通任务接着再展开 MCP resource 和本地 `@path`，然后交给 Agent；不要只靠 JLine 提交后留下的那一行，否则 activity 重绘或状态区刷新可能让用户输入从可见历史里消失。`/clear` 清空 ReAct conversationHistory（含已注入的 Skill 正文）和对应的 Session Memory 预计算状态，并重建不含上一轮检索记忆的 system prompt；长期记忆保留。`/compact` 会手动用完整摘要压缩当前 ReAct conversationHistory，不等上下文到阈值，保留最近 1 个 user 轮次和 tool_call/tool_result 的配对边界。
+- 普通任务和斜杠命令提交后，`Main` 会把这轮的原始输入用暗色整行块写回 transcript：输入时左提示仍是 `* `，提交后的回显左提示改成 `>`；单行输入只占一行，不额外加空行。普通任务接着再展开 MCP resource 和本地 `@path`，然后交给 Agent；不要只靠 JLine 提交后留下的那一行，否则 activity 重绘或状态区刷新可能让用户输入从可见历史里消失。`/clear` 清空 ReAct conversationHistory（含已注入的 Skill 正文）和对应的 Session Memory 预计算状态，并重建不含上一轮检索记忆的 system prompt；长期记忆保留。`/compact` 会手动用完整摘要压缩当前 ReAct conversationHistory，不等上下文到阈值，保留最近 20k token 的尾部和 tool_call/tool_result 的配对边界。
 - ReAct 调用 LLM 期间，inline renderer 用固定高度的 live thinking 区动态显示 `Thinking...` 和带灰色竖线的 reasoning 预览；这块区域只能清理自己刚打印的几行，不能用独立的 JLine `Display.update()` / `CLEAR_TO_EOS` 往上覆盖 transcript。content 或 tool call 开始前，先清掉 live 区，再把完整的 reasoning 引用块写进正文区；正文回答开头用不显眼的标记，不再输出醒目的标题。
 - 交互期间的输出应优先走 `Renderer.stream()`；`Main`、`PlanExecuteAgent`、`Planner`、`AgentOrchestrator` 都支持把输出流接到 inline renderer，免得直接抢 stdout。`CodeIndex` 的索引进度通过 `ProgressListener` 注入，`/index` 应绑定到当前 renderer 的输出流。
 - Phase 22 开始，`InlineRenderer` 可以绑定当前的 `LineReader`；`LineReader.isReading()` 为 true 时，`Renderer.stream()` 的整行输出优先通过 `LineReader#printAbove` 显示在输入行上方；没绑定、不在读取状态或在测试里时，退回原来的 `PrintStream`。

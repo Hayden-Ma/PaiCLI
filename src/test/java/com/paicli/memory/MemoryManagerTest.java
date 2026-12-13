@@ -61,9 +61,9 @@ class MemoryManagerTest {
     @Test
     void compressionTriggerRatioAppliesToAllModelsUniformly() {
         MemoryManager manager = new MemoryManager(new GLMClient("test-key"));
-        assertEquals(0.835, manager.getContextProfile().compressionTriggerRatio(), 0.001);
+        assertEquals(0.9, manager.getContextProfile().compressionTriggerRatio(), 0.001);
         assertEquals(200000, manager.getTokenBudget().getContextWindow());
-        assertEquals(167000, manager.getContextProfile().compressionTriggerTokens());
+        assertEquals(180000, manager.getContextProfile().compressionTriggerTokens());
     }
 
     @Test

@@ -41,7 +41,8 @@ class AgentSessionResumeTest {
         QueueClient firstLlm = new QueueClient(List.of(
                 new LlmClient.ChatResponse("assistant", "先读文件", "tool reasoning", List.of(toolCall), 10, 2),
                 new LlmClient.ChatResponse("assistant", "answer-1", "final reasoning", null, 10, 2),
-                new LlmClient.ChatResponse("assistant", "answer-2", null, null, 10, 2),
+                // 手动压缩保留最近 20k token，最后一轮得超过 20k 才有东西可压
+                new LlmClient.ChatResponse("assistant", "answer-2 " + "x".repeat(80_000), null, null, 10, 2),
                 new LlmClient.ChatResponse("assistant", SUMMARY, null, null, 10, 2),
                 new LlmClient.ChatResponse("assistant", "answer-3", null, null, 10, 2)
         ));

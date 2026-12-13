@@ -9,7 +9,7 @@ import com.paicli.llm.LlmClient;
  * 全模型走同一套行为，只是 window 大小不同导致触发时机和容量不同。
  *
  * 全局常量：
- * - 压缩触发阈值：预留摘要输出空间后，再保留 13k token 自动压缩缓冲
+ * - 压缩触发阈值：当前估算上下文 ≥ window - 20k 就压缩，这 20k 留给下一轮对话的输入、输出和工具结果
  *
  * 按 window 派生：
  * - 注入到 system prompt 的相关记忆 token 上限 = window × 0.005，封顶 5000
@@ -23,8 +23,8 @@ public record ContextProfile(
         boolean promptCachingSupported,
         String promptCacheMode
 ) {
-    public static final int MAX_SUMMARY_OUTPUT_RESERVE_TOKENS = 20_000;
-    public static final int AUTOCOMPACT_BUFFER_TOKENS = 13_000;
+    /** 留给下一轮对话的余量：窗口 - 当前估算上下文 < 这个值就触发压缩。 */
+    public static final int NEXT_TURN_RESERVE_TOKENS = 20_000;
     public static final double MIN_COMPRESSION_TRIGGER_RATIO = 0.50;
     private static final int MIN_WINDOW = 8_000;
     private static final int MCP_RESOURCE_INDEX_MIN_WINDOW = 32_000;
@@ -82,9 +82,7 @@ public record ContextProfile(
 
     private static int autoCompactTriggerTokens(int window) {
         int safeWindow = Math.max(MIN_WINDOW, window);
-        int summaryReserve = Math.min(MAX_SUMMARY_OUTPUT_RESERVE_TOKENS, Math.max(1_000, safeWindow / 4));
-        int buffer = Math.min(AUTOCOMPACT_BUFFER_TOKENS, Math.max(1_000, safeWindow / 8));
-        int trigger = safeWindow - summaryReserve - buffer;
+        int trigger = safeWindow - NEXT_TURN_RESERVE_TOKENS;
         return Math.max(1_000, Math.min(safeWindow - 1, trigger));
     }
 }
