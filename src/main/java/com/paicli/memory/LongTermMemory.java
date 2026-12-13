@@ -27,6 +27,13 @@ import java.util.stream.Collectors;
  * 文件损坏时保留内存中最后一份可用数据，不会因为一次解析失败清空全部记忆。
  */
 public class LongTermMemory implements Memory {
+
+    /** 记忆内容发生变化后的回调；语义索引用它做防抖同步。 */
+    @FunctionalInterface
+    public interface ChangeListener {
+        void onChange();
+    }
+
     private static final Logger log = LoggerFactory.getLogger(LongTermMemory.class);
     private static final String STORAGE_DIR_PROPERTY = "paicli.memory.dir";
     private static final String STORAGE_DIR_ENV = "PAICLI_MEMORY_DIR";
@@ -35,7 +42,8 @@ public class LongTermMemory implements Memory {
     private final AtomicInteger tokenCounter;
     private final ObjectMapper mapper;
     private final LongTermMemoryFile storage;
-    private final MemoryConflictDetector conflictDetector;
+    private final MemoryConflictArbiter conflictArbiter;
+    private volatile ChangeListener changeListener;
 
     public LongTermMemory() {
         this(resolveStorageDir());
@@ -46,7 +54,7 @@ public class LongTermMemory implements Memory {
     }
 
     LongTermMemory(File storageDir, MemoryConflictDetector conflictDetector) {
-        this.conflictDetector = conflictDetector;
+        this.conflictArbiter = new MemoryConflictArbiter(conflictDetector);
         this.entries = new ConcurrentHashMap<>();
         this.tokenCounter = new AtomicInteger(0);
         this.mapper = new ObjectMapper();
@@ -93,6 +101,24 @@ public class LongTermMemory implements Memory {
         return withStorageLock(() -> writeLocked(entry, replaceId, allowConflict, projectKey));
     }
 
+    /**
+     * 注入模型精判层；传 null 关闭。自动提取路径始终不调模型。
+     *
+     * <p>默认不启用，需要 {@code paicli.memory.conflict.judge=on} 或
+     * {@code PAICLI_MEMORY_CONFLICT_JUDGE=on}；评测、无头任务和微信通道保持关闭。</p>
+     */
+    public void setConflictJudge(MemoryConflictJudge judge) {
+        conflictArbiter.setJudge(judge);
+    }
+
+    /** 给状态展示用的一句话：模型精判层是否启用、熔断器现在什么状态。 */
+    public String conflictJudgeStatus() {
+        if (!conflictArbiter.judgeEnabled()) {
+            return "关闭（只做数字版本规则 + Dice 硬阈值）";
+        }
+        return "开启（" + conflictArbiter.breaker().describe() + "）";
+    }
+
     private MemoryWriteResult writeLocked(MemoryEntry entry, String replaceId,
                                           boolean allowConflict, String projectKey) {
         String scope = scopeOf(entry);
@@ -119,15 +145,16 @@ public class LongTermMemory implements Memory {
             return MemoryWriteResult.duplicate(verified, scope);
         }
 
+        List<MemoryEntry> similarAllowed = List.of();
         if (!allowConflict) {
-            List<MemoryEntry> conflicts = entries.values().stream()
-                    .filter(existing -> !existing.getId().equals(excludedId))
-                    .filter(existing -> conflictDetector.isConflict(existing, entry))
-                    .sorted(Comparator.comparing(MemoryEntry::getTimestamp))
-                    .toList();
-            if (!conflicts.isEmpty()) {
-                return MemoryWriteResult.conflict(entry, conflicts, scope);
+            MemoryConflictArbiter.Decision decision = conflictArbiter.detect(entry, entries.values(), excludedId);
+            if (!decision.conflicts().isEmpty()) {
+                return MemoryWriteResult.conflict(entry, decision.conflicts(), decision.reasons(), scope);
             }
+            similarAllowed = decision.similarAllowed();
+        } else {
+            // 用户明确要求两条都留：如果模型之前判过冲突，这就是一次误报。
+            conflictArbiter.recordUserOverride(entry);
         }
 
         if (target != null) {
@@ -136,16 +163,16 @@ public class LongTermMemory implements Memory {
         putEntry(entry);
         saveToDisk();
         return target == null
-                ? MemoryWriteResult.stored(entry, scope)
-                : MemoryWriteResult.replaced(entry, target, scope);
+                ? MemoryWriteResult.stored(entry, scope, similarAllowed)
+                : MemoryWriteResult.replaced(entry, target, scope, similarAllowed);
     }
 
     /** Automatic candidates never refresh verification time, replace entries, or bypass conflicts. */
     public synchronized boolean writeAutomatic(MemoryEntry entry) {
         return withStorageLock(() -> {
-            if (entries.containsKey(entry.getId()) || entries.values().stream().anyMatch(existing ->
-                    MemoryDeduplicator.isDuplicate(existing, entry)
-                            || conflictDetector.isConflict(existing, entry))) {
+            if (entries.containsKey(entry.getId())
+                    || entries.values().stream().anyMatch(existing -> MemoryDeduplicator.isDuplicate(existing, entry))
+                    || conflictArbiter.hasConflict(entry, entries.values(), null)) {
                 return false;
             }
             putEntry(entry);
@@ -298,6 +325,29 @@ public class LongTermMemory implements Memory {
         storage.write(entries.values().stream()
                 .map(this::entryToMap)
                 .collect(Collectors.toList()));
+        notifyChanged();
+    }
+
+    /**
+     * 注册长期记忆变更回调（语义索引同步用）。
+     *
+     * <p>回调在写入完成、仍持有存储锁时触发，只能做轻量的事（比如防抖调度），
+     * 不能在回调里同步调用 {@link #getAll()} 之类的读方法。</p>
+     */
+    public void setChangeListener(ChangeListener listener) {
+        this.changeListener = listener;
+    }
+
+    private void notifyChanged() {
+        ChangeListener listener = changeListener;
+        if (listener == null) {
+            return;
+        }
+        try {
+            listener.onChange();
+        } catch (RuntimeException e) {
+            log.warn("长期记忆变更通知失败: {}", e.getMessage());
+        }
     }
 
     /** 其他实例或进程改过文件时，读取前刷新内存视图。 */

@@ -16,32 +16,77 @@ final class MemoryConflictDetector {
     static final String THRESHOLD_PROPERTY = "paicli.memory.conflict.threshold";
     static final String THRESHOLD_ENV = "PAICLI_MEMORY_CONFLICT_THRESHOLD";
 
+    /** 粗筛阈值：过了它才值得交给模型精判，本身不等于冲突。 */
+    static final double DEFAULT_COARSE_THRESHOLD = 0.6d;
+    static final String COARSE_THRESHOLD_PROPERTY = "paicli.memory.conflict.coarse.threshold";
+    static final String COARSE_THRESHOLD_ENV = "PAICLI_MEMORY_CONFLICT_COARSE_THRESHOLD";
+
     /** 数字/版本号掩码占位符，用私有区字符避免和正文撞车。 */
     private static final String NUMBER_MASK = "\uE000";
 
+    /** 两条记忆的关系。 */
+    enum Relation {
+        /** 无关，或者本来就是重复（重复由去重器处理） */
+        NONE,
+        /** 字面有点像但不够硬，只有粗筛过了，交给模型判断 */
+        CANDIDATE,
+        /** 字面高度相似，达到硬阈值 */
+        SIMILAR,
+        /** 只差数字或版本号，最确定的一类 */
+        NUMERIC_VARIANT
+    }
+
+    /** 一次比较的结果：关系加上字面相似度（排序和粗筛用）。 */
+    record Match(Relation relation, double dice) {
+        boolean isConflict() {
+            return relation == Relation.NUMERIC_VARIANT || relation == Relation.SIMILAR;
+        }
+    }
+
     private final double similarityThreshold;
+    private final double coarseThreshold;
 
     MemoryConflictDetector(double similarityThreshold) {
+        this(similarityThreshold, DEFAULT_COARSE_THRESHOLD);
+    }
+
+    MemoryConflictDetector(double similarityThreshold, double coarseThreshold) {
         this.similarityThreshold = similarityThreshold;
+        // 粗筛阈值不能高于硬阈值，否则粗筛带会被硬阈值吃掉。
+        this.coarseThreshold = Math.min(coarseThreshold, similarityThreshold);
     }
 
     static MemoryConflictDetector fromConfiguration() {
-        return new MemoryConflictDetector(configuredThreshold());
+        return new MemoryConflictDetector(configuredThreshold(), configuredCoarseThreshold());
     }
 
     boolean isConflict(MemoryEntry existing, MemoryEntry incoming) {
+        return match(existing, incoming).isConflict();
+    }
+
+    Match match(MemoryEntry existing, MemoryEntry incoming) {
         if (!MemoryDeduplicator.sameDomain(existing, incoming)) {
-            return false;
+            return new Match(Relation.NONE, 0d);
         }
         if (MemoryDeduplicator.isDuplicate(existing, incoming)) {
-            return false;
+            return new Match(Relation.NONE, 0d);
         }
         String left = MemoryDeduplicator.canonicalize(existing.getContent());
         String right = MemoryDeduplicator.canonicalize(incoming.getContent());
         if (left.isEmpty() || right.isEmpty()) {
-            return false;
+            return new Match(Relation.NONE, 0d);
         }
-        return isNumericVariant(left, right) || bigramDice(left, right) >= similarityThreshold;
+        if (isNumericVariant(left, right)) {
+            return new Match(Relation.NUMERIC_VARIANT, 1d);
+        }
+        double dice = bigramDice(left, right);
+        if (dice >= similarityThreshold) {
+            return new Match(Relation.SIMILAR, dice);
+        }
+        if (dice >= coarseThreshold) {
+            return new Match(Relation.CANDIDATE, dice);
+        }
+        return new Match(Relation.NONE, dice);
     }
 
     /** 只有数字或版本号不同，其余文字完全一致。 */
@@ -82,18 +127,26 @@ final class MemoryConflictDetector {
     }
 
     private static double configuredThreshold() {
-        String raw = System.getProperty(THRESHOLD_PROPERTY);
+        return configured(THRESHOLD_PROPERTY, THRESHOLD_ENV, DEFAULT_SIMILARITY_THRESHOLD);
+    }
+
+    private static double configuredCoarseThreshold() {
+        return configured(COARSE_THRESHOLD_PROPERTY, COARSE_THRESHOLD_ENV, DEFAULT_COARSE_THRESHOLD);
+    }
+
+    private static double configured(String property, String env, double fallback) {
+        String raw = System.getProperty(property);
         if (raw == null || raw.isBlank()) {
-            raw = System.getenv(THRESHOLD_ENV);
+            raw = System.getenv(env);
         }
         if (raw == null || raw.isBlank()) {
-            return DEFAULT_SIMILARITY_THRESHOLD;
+            return fallback;
         }
         try {
             double value = Double.parseDouble(raw.trim());
-            return value > 0d && value <= 1d ? value : DEFAULT_SIMILARITY_THRESHOLD;
+            return value > 0d && value <= 1d ? value : fallback;
         } catch (NumberFormatException e) {
-            return DEFAULT_SIMILARITY_THRESHOLD;
+            return fallback;
         }
     }
 }

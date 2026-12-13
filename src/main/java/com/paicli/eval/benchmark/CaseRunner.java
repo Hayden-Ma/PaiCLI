@@ -4,6 +4,7 @@ import com.paicli.agent.Agent;
 import com.paicli.eval.LlmJudge;
 import com.paicli.llm.LlmClient;
 import com.paicli.memory.LongTermMemory;
+import com.paicli.memory.MemoryIndexes;
 import com.paicli.memory.MemoryManager;
 import com.paicli.tool.ToolOutput;
 import com.paicli.runtime.CancellationContext;
@@ -89,6 +90,10 @@ public final class CaseRunner {
         Path memoryDir = null;
         ScheduledExecutorService watchdog = null;
         CancellationToken token = null;
+        // 评测工作区必须和真实长期记忆/ES 隔离：即使外层配了 RAG_STORE=es，
+        // 这一轮也不许创建语义索引、不许产生 embedding 调用。
+        String previousMemoryStore = System.getProperty(MemoryIndexes.STORE_PROPERTY);
+        System.setProperty(MemoryIndexes.STORE_PROPERTY, "local");
         try {
             Path fixture = suite.resolveFixture(caseDefinition);
             workspace = CaseWorkspace.materialize(fixture);
@@ -169,6 +174,7 @@ public final class CaseRunner {
                 CaseWorkspace.deleteRecursively(workspace);
                 CaseWorkspace.deleteRecursively(memoryDir);
             }
+            restoreProperty(MemoryIndexes.STORE_PROPERTY, previousMemoryStore);
         }
     }
 

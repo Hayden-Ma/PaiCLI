@@ -5,6 +5,7 @@ import com.paicli.context.ContextProfile;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -13,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Memory 管理器 - Memory 系统的门面类
@@ -26,7 +28,10 @@ public class MemoryManager {
     private static final Logger log = LoggerFactory.getLogger(MemoryManager.class);
     private final LongTermMemory longTermMemory;
     private final MemoryRetriever retriever;
+    private final MemorySemanticIndex semanticIndex;
+    private final MemoryIndexSync indexSync;
     private final AutoFactExtractor autoFactExtractor;
+    private final AtomicReference<LlmClient> conflictJudgeClient = new AtomicReference<>();
     private boolean autoFactExtractionEnabled;
     private TokenBudget tokenBudget;
     private ContextProfile contextProfile;
@@ -51,15 +56,37 @@ public class MemoryManager {
     private MemoryManager(LlmClient llmClient, ContextProfile contextProfile, LongTermMemory longTermMemory) {
         this.contextProfile = contextProfile;
         this.longTermMemory = longTermMemory != null ? longTermMemory : new LongTermMemory();
-        this.retriever = new MemoryRetriever(this.longTermMemory);
+        this.semanticIndex = MemoryIndexes.create();
+        MemoryEmbedder embedder = semanticIndex == null ? null : MemoryIndexes.defaultEmbedder();
+        this.indexSync = semanticIndex == null
+                ? null
+                : new MemoryIndexSync(this.longTermMemory, semanticIndex, embedder);
+        if (indexSync != null) {
+            // 首次对齐覆盖“启动时已有记忆但索引为空”和“另一个进程改过 JSON”两种情况；
+            // 之后的写入走防抖调度，不逐条推送。
+            this.longTermMemory.setChangeListener(indexSync::schedule);
+            indexSync.schedule();
+            this.retriever = new MemoryRetriever(this.longTermMemory, semanticIndex, embedder);
+        } else {
+            this.retriever = new MemoryRetriever(this.longTermMemory);
+        }
         this.autoFactExtractor = new AutoFactExtractor(llmClient);
         this.tokenBudget = new TokenBudget(contextProfile.maxContextWindow());
         this.currentProject = defaultProjectKey();
+        this.conflictJudgeClient.set(llmClient);
+        if (LlmMemoryConflictJudge.enabled()) {
+            // 显式保存记忆时的模型精判层；自动提取路径不走它，评测和无头任务默认也不启用。
+            this.longTermMemory.setConflictJudge(new LlmMemoryConflictJudge(
+                    conflictJudgeClient::get,
+                    LlmMemoryConflictJudge.DEFAULT_TIMEOUT,
+                    (input, output, cached) -> tokenBudget.recordUsage(input, output, cached)));
+        }
     }
 
     public void setLlmClient(LlmClient llmClient) {
         applyContextProfile(ContextProfile.from(llmClient));
         autoFactExtractor.setLlmClient(llmClient);
+        conflictJudgeClient.set(llmClient);
     }
 
     public void setAutoFactExtractionEnabled(boolean enabled) {
@@ -226,6 +253,19 @@ public class MemoryManager {
         return retriever.buildContextForQuery(query, maxTokens, currentProject);
     }
 
+    /** 语义记忆召回是否启用（跟随 RAG_STORE=es，或显式 PAICLI_MEMORY_STORE=es）。 */
+    public boolean isSemanticMemoryEnabled() {
+        return semanticIndex != null;
+    }
+
+    /** 立即把长期记忆对齐到语义索引；未启用时抛 IllegalStateException。 */
+    public MemoryIndexSync.SyncResult reindexSemanticIndex() throws IOException {
+        if (indexSync == null) {
+            throw new IllegalStateException("语义记忆索引未启用：设置 RAG_STORE=es 或 PAICLI_MEMORY_STORE=es");
+        }
+        return indexSync.syncNow();
+    }
+
     /**
      * 记录 token 使用
      */
@@ -250,8 +290,11 @@ public class MemoryManager {
     public String getSystemStatus() {
         return "上下文策略: " + contextProfile.summary() + "\n" +
                 "短期上下文: 由当前 Agent conversationHistory 维护\n" +
+                "语义记忆召回: " + (semanticIndex != null
+                        ? "开启（ES kNN 语义 + 本地 BM25 关键词）" : "关闭（仅本地 BM25 关键词）") + "\n" +
                 "自动事实提取: " + (autoFactExtractionEnabled
                         ? (blocksAutomaticMemory() ? "开启（外部内容防护暂停）" : "开启") : "关闭") + "\n" +
+                "记忆冲突模型精判: " + longTermMemory.conflictJudgeStatus() + "\n" +
                 longTermMemory.getStatusSummary() + "\n" +
                 tokenBudget.getUsageReport();
     }

@@ -10,6 +10,7 @@ import com.paicli.llm.DeepSeekClient;
 import com.paicli.llm.GLMClient;
 import com.paicli.llm.HunyuanClient;
 import com.paicli.llm.LlmClient;
+import com.paicli.memory.MemoryIndexes;
 import com.paicli.memory.MemoryManager;
 import com.paicli.prompt.PromptAssembler;
 import com.paicli.render.Renderer;
@@ -37,6 +38,8 @@ public final class BenchmarkWorkerMain {
     }
 
     public static void main(String[] args) {
+        // 评测 worker 不碰真实 ES / Embedding：长期记忆只走本地关键词召回。
+        System.setProperty(MemoryIndexes.STORE_PROPERTY, "local");
         PrintStream protocolOut = System.out;
         System.setOut(new PrintStream(OutputStream.nullOutputStream(), true, StandardCharsets.UTF_8));
 

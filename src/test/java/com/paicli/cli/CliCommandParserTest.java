@@ -313,6 +313,14 @@ class CliCommandParserTest {
     }
 
     @Test
+    void parsesMemoryReindexSlashCommand() {
+        CliCommandParser.ParsedCommand command = CliCommandParser.parse("/memory reindex");
+
+        assertEquals(CliCommandParser.CommandType.MEMORY_REINDEX, command.type());
+        assertNull(command.payload());
+    }
+
+    @Test
     void parsesMemoryListSlashCommand() {
         CliCommandParser.ParsedCommand command = CliCommandParser.parse("/memory list");
 

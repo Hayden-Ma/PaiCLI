@@ -127,6 +127,31 @@ import java.util.regex.Pattern;
 public class Main {
     private static final String VERSION = "16.1.0";
     private static final String ENV_FILE = ".env";
+
+    /**
+     * 这些运行时配置会被各模块直接读环境变量 / 系统属性（EmbeddingClient、RetrievalStores、
+     * MemoryIndexes），本身不解析 .env。启动时把它们从 .env 补进系统属性，省得用户还得
+     * 在 shell 里 export；已有的系统属性 / 环境变量优先，不会被文件覆盖。
+     */
+    private static final String[] DOTENV_RUNTIME_KEYS = {
+            "PAICLI_MEMORY_STORE",
+            "PAICLI_MEMORY_CONFLICT_JUDGE",
+            "PAICLI_MEMORY_CONFLICT_COARSE_THRESHOLD",
+            "PAICLI_MEMORY_CONFLICT_JUDGE_BREAKER_MIN_SAMPLES",
+            "PAICLI_MEMORY_CONFLICT_JUDGE_BREAKER_MAX_RATE",
+            "PAICLI_MEMORY_CONFLICT_JUDGE_BREAKER_COOLDOWN_SECONDS",
+            "RAG_STORE",
+            "ES_URL",
+            "ES_USERNAME",
+            "ES_PASSWORD",
+            "ES_API_KEY",
+            "ES_EMBEDDING_DIMS",
+            "EMBEDDING_PROVIDER",
+            "EMBEDDING_MODEL",
+            "EMBEDDING_BASE_URL",
+            "EMBEDDING_API_KEY",
+            "EMBEDDING_BATCH_SIZE"
+    };
     private static final String LOG_DIR_PROPERTY = "paicli.log.dir";
     private static final String LOG_LEVEL_PROPERTY = "paicli.log.level";
     private static final String LOG_MAX_HISTORY_PROPERTY = "paicli.log.maxHistory";
@@ -220,6 +245,7 @@ public class Main {
     }
 
     public static void main(String[] args) {
+        applyDotEnvRuntimeConfig();
         configureAwtForCli();
         if (WechatCommandMain.isWechatCommand(args)) {
             configureLogging();
@@ -612,6 +638,7 @@ public class Main {
                         ui.println("   /memory delete <id> - 删除单条长期记忆");
                         ui.println("   /memory verify <id> - 确认记忆仍然成立，刷新最后核实时间");
                         ui.println("   /memory replace <id> <新事实> - 用新内容替换冲突/过时的记忆");
+                        ui.println("   /memory reindex - 重新同步语义记忆索引（需启用 ES）");
                         ui.println("   /memory clear - 清空长期记忆");
                         ui.println("   /save <事实> - 保存项目级长期记忆；/save --global <事实> 保存全局记忆");
                         ui.println("   /save --force <事实> - 与已有记忆冲突时仍保留两条");
@@ -651,6 +678,19 @@ public class Main {
                         reactAgent.getMemoryManager().clearLongTerm();
                         ui.println("🧹 长期记忆已清空\n");
                         ui.println();
+                        continue;
+                    }
+                    case MEMORY_REINDEX -> {
+                        MemoryManager memoryManager = reactAgent.getMemoryManager();
+                        if (!memoryManager.isSemanticMemoryEnabled()) {
+                            ui.println("ℹ️ 语义记忆索引未启用：设置 RAG_STORE=es（或 PAICLI_MEMORY_STORE=es）后重启\n");
+                        } else {
+                            try {
+                                ui.println("🔄 " + memoryManager.reindexSemanticIndex().describe() + "\n");
+                            } catch (IOException e) {
+                                ui.println("❌ 同步语义记忆索引失败: " + e.getMessage() + "\n");
+                            }
+                        }
                         continue;
                     }
                     case MEMORY_SAVE -> {
@@ -1205,6 +1245,7 @@ public class Main {
     }
 
     private static int runBench(String[] args) {
+        forceMemoryConflictJudgeOff();
         BenchCliArgs benchArgs = parseBenchArgs(args);
         if (benchArgs.suitePath() == null) {
             System.err.println("用法: bench --suite <suite.json> [--runs k] [--out dir] "
@@ -1274,6 +1315,7 @@ public class Main {
      * 评测期间同步占用终端，完成后自动回到输入。
      */
     private static void runEvalFromPayload(String payload, PrintStream ui) {
+        forceMemoryConflictJudgeOff();
         String[] tokens = payload == null || payload.isBlank()
                 ? new String[0]
                 : payload.trim().split("\\s+");
@@ -1381,6 +1423,7 @@ public class Main {
     }
 
     private static String runHeadlessTask(String prompt, LlmClient llmClient) {
+        forceMemoryConflictJudgeOff();
         ToolRegistry registry = new ToolRegistry();
         registry.setProjectPath(Path.of(".").toAbsolutePath().normalize().toString());
         com.paicli.tool.CommandSandboxStatus sandboxStatus = registry.configureCommandSandbox(
@@ -3348,6 +3391,39 @@ public class Main {
             return Path.of(System.getProperty("user.home"), value.substring(2)).toString();
         }
         return value;
+    }
+
+    static void applyDotEnvRuntimeConfig() {
+        applyDotEnvRuntimeConfig(new File(ENV_FILE),
+                new File(System.getProperty("user.home"), ENV_FILE));
+    }
+
+    /** 按“系统属性 → 环境变量 → .env（项目优先于用户目录）”的顺序补齐运行时配置。 */
+    static void applyDotEnvRuntimeConfig(File... envFiles) {
+        for (String key : DOTENV_RUNTIME_KEYS) {
+            if (!isBlank(System.getProperty(key)) || !isBlank(System.getenv(key))) {
+                continue;
+            }
+            for (File envFile : envFiles) {
+                String value = readValueFromFile(envFile, key);
+                if (!isBlank(value)) {
+                    System.setProperty(key, value);
+                    break;
+                }
+            }
+        }
+    }
+
+    /**
+     * 评测和无头任务强制关掉记忆冲突的模型精判层：这些入口没有人盯着，
+     * 写入行为必须可复现，也不能因为多一次模型调用而改变结果或耗时。
+     */
+    private static void forceMemoryConflictJudgeOff() {
+        System.setProperty("paicli.memory.conflict.judge", "off");
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.isBlank();
     }
 
     private static String loadConfigValue(String key, String defaultValue) {

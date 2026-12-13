@@ -70,7 +70,7 @@ scripts/nightly-bench.sh
 - 上下文增长到清理阈值（默认 min(100k, 摘要阈值 × 60%)）时，先把最近 3 条之外的旧工具结果换成一行占位说明（做法参考 Anthropic 的 context editing），需要时可以重新调用工具，或读回已写入磁盘的结果文件；仍接近预算才做摘要
 - 会话读过网页、浏览器或 MCP 返回的外部内容后，自动事实提取和其他自动写入都会停止；`save_memory` 需要用户当轮明确说“记住”，显式保存的条目标注 `external_context`（`PAICLI_MEMORY_DISABLE_ON_EXTERNAL_CONTEXT=false` 可关闭这项保护）
 - 对话接近预算时自动做四栏目摘要压缩；过长的旧历史先分段摘要再合并，每一段都会覆盖到；格式不合格或 Token 没减少时保留原对话。也可以开启 Session Memory 增量摘要这条快速压缩方式，用不了时改用完整对话摘要。摘要会丢细节；超大工具结果另有“写入磁盘、需要时读回”的机制
-- 新增 `/memory` 查看状态、`/memory list/search/delete/clear` 管理长期记忆、`/save` 手动保存事实；Agent 在用户明确说“记一下 / 记住”时可调用 `save_memory`
+- 新增 `/memory` 查看状态、`/memory list/search/delete/reindex/clear` 管理长期记忆、`/save` 手动保存事实；Agent 在用户明确说“记一下 / 记住”时可调用 `save_memory`
 
 ### 第四期：RAG 检索 + 代码库理解
 
@@ -564,6 +564,8 @@ export AGNES_BASE_URL=https://apihub.agnes-ai.com/v1
 每条记忆记录写入时间和最后核实时间；自动提取条目额外标注“待核实”，在用户确认前不把写入时间表述成用户核实时间。超过 `PAICLI_MEMORY_STALE_DAYS`（默认 30 天）未核实的记忆在检索注入和 `/memory list` 中标注“可能已过时”。`/memory verify <id>` 表示用户确认仍然成立并刷新核实时间。system prompt 要求模型把记忆当线索：行动前用当前文件核实，不一致时以文件为准并提示用户更新记忆。
 可用 `/memory list` 查看长期记忆，`/memory search <关键词>` 搜索当前项目可见记忆，`/memory delete <id>` 删除单条记忆。
 
+召回是混合的：关键词腿用 jieba 分词 + BM25 在本地算，语义腿走 ES8 的 kNN 向量检索（和代码检索共用同一套 `ES_*` / `EMBEDDING_*` 配置），两条腿的分数各自归一化后取较高分，双路都命中再加一次固定加成，最后按写入时间衰减。语义腿是可选的：配了 `RAG_STORE=es` 时默认启用，`PAICLI_MEMORY_STORE=es` 可强制开启、`=local` 可强制关闭；ES 或 Embedding 服务不可用时自动回退纯本地关键词召回。记忆正文、作用域和核实状态永远从本地 JSON 读取，索引只负责排序，索引坏了也不会读错内容。`/memory reindex` 手动把本地记忆和索引对齐（换 Embedding 模型后会全量重嵌）。
+
 项目级记忆使用 Markdown 文件维护，和 `/save` 的长期记忆分工不同：
 
 - `~/.paicli/PAI.md`：用户级稳定偏好，所有项目可见。
@@ -877,6 +879,7 @@ I
 - `/memory delete <id>` - 删除单条长期记忆
 - `/memory verify <id>` - 确认记忆仍然成立，刷新最后核实时间
 - `/memory replace <id> <新事实>` - 用新内容替换冲突或过时的记忆（新条目沿用旧条目作用域）
+- `/memory reindex` - 重新同步语义记忆索引（需启用 ES；换 Embedding 模型后用它全量重嵌）
 - `/memory clear` - 清空长期记忆
 - `/save <事实>` - 手动保存项目级关键事实到长期记忆；`/save --global <事实>` 保存跨项目通用偏好；`/save --force <事实>` 与已有记忆冲突时两条都保留
 - `save_memory` - Agent 内置工具，仅在用户明确要求保存长期偏好或稳定事实时调用；默认 `scope=project`，跨项目通用偏好才用 `scope=global`

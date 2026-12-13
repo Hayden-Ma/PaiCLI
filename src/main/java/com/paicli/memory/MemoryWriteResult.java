@@ -4,19 +4,25 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 一次长期记忆写入的结果。
  *
  * <p>冲突时不会写入任何内容，{@link #describe()} 会把已有条目和新内容一起列出来，
  * 并给出三种处理方式，由用户决定保留哪一条。</p>
+ *
+ * <p>{@code conflictReasons} 是模型精判给出的理由（没有模型结论时为空）；
+ * {@code similarAllowed} 是"字面很像、但模型判断不是同一事实"而放行的旧条目，写入成功时提示用户。</p>
  */
 public record MemoryWriteResult(Status status,
                                 MemoryEntry entry,
                                 List<MemoryEntry> conflicts,
                                 MemoryEntry replaced,
                                 String scope,
-                                String requestedReplaceId) {
+                                String requestedReplaceId,
+                                Map<String, String> conflictReasons,
+                                List<MemoryEntry> similarAllowed) {
 
     public enum Status {
         /** 新条目已写入 */
@@ -33,26 +39,45 @@ public record MemoryWriteResult(Status status,
 
     public MemoryWriteResult {
         conflicts = conflicts == null ? List.of() : List.copyOf(conflicts);
+        conflictReasons = conflictReasons == null ? Map.of() : Map.copyOf(conflictReasons);
+        similarAllowed = similarAllowed == null ? List.of() : List.copyOf(similarAllowed);
     }
 
     static MemoryWriteResult stored(MemoryEntry entry, String scope) {
-        return new MemoryWriteResult(Status.STORED, entry, List.of(), null, scope, null);
+        return stored(entry, scope, List.of());
+    }
+
+    static MemoryWriteResult stored(MemoryEntry entry, String scope, List<MemoryEntry> similarAllowed) {
+        return new MemoryWriteResult(Status.STORED, entry, List.of(), null, scope, null, Map.of(), similarAllowed);
     }
 
     static MemoryWriteResult replaced(MemoryEntry entry, MemoryEntry replaced, String scope) {
-        return new MemoryWriteResult(Status.REPLACED, entry, List.of(), replaced, scope, replaced.getId());
+        return replaced(entry, replaced, scope, List.of());
+    }
+
+    static MemoryWriteResult replaced(MemoryEntry entry, MemoryEntry replaced, String scope,
+                                      List<MemoryEntry> similarAllowed) {
+        return new MemoryWriteResult(Status.REPLACED, entry, List.of(), replaced, scope, replaced.getId(),
+                Map.of(), similarAllowed);
     }
 
     static MemoryWriteResult duplicate(MemoryEntry existing, String scope) {
-        return new MemoryWriteResult(Status.DUPLICATE, existing, List.of(), null, scope, null);
+        return new MemoryWriteResult(Status.DUPLICATE, existing, List.of(), null, scope, null, Map.of(), List.of());
     }
 
     static MemoryWriteResult conflict(MemoryEntry incoming, List<MemoryEntry> conflicts, String scope) {
-        return new MemoryWriteResult(Status.CONFLICT, incoming, conflicts, null, scope, null);
+        return conflict(incoming, conflicts, Map.of(), scope);
+    }
+
+    static MemoryWriteResult conflict(MemoryEntry incoming, List<MemoryEntry> conflicts,
+                                      Map<String, String> conflictReasons, String scope) {
+        return new MemoryWriteResult(Status.CONFLICT, incoming, conflicts, null, scope, null,
+                conflictReasons, List.of());
     }
 
     static MemoryWriteResult replaceTargetNotFound(MemoryEntry incoming, String replaceId, String scope) {
-        return new MemoryWriteResult(Status.REPLACE_TARGET_NOT_FOUND, incoming, List.of(), null, scope, replaceId);
+        return new MemoryWriteResult(Status.REPLACE_TARGET_NOT_FOUND, incoming, List.of(), null, scope, replaceId,
+                Map.of(), List.of());
     }
 
     public boolean written() {
@@ -63,10 +88,10 @@ public record MemoryWriteResult(Status status,
     public String describe() {
         String content = entry == null ? "" : entry.getContent();
         return switch (status) {
-            case STORED -> "💾 已保存到长期记忆(" + scope + "): " + content;
+            case STORED -> "💾 已保存到长期记忆(" + scope + "): " + content + describeSimilarAllowed();
             case REPLACED -> "💾 已用新内容替换长期记忆 " + replaced.getId() + "(" + scope + ")\n"
                     + "  旧: " + replaced.getContent() + "\n"
-                    + "  新: " + content + " (" + entry.getId() + ")";
+                    + "  新: " + content + " (" + entry.getId() + ")" + describeSimilarAllowed();
             case DUPLICATE -> "💾 长期记忆中已有等价条目 " + entry.getId()
                     + "，未重复写入，已刷新其核实时间: " + content;
             case REPLACE_TARGET_NOT_FOUND -> "❌ 未写入：要替换的长期记忆 " + requestedReplaceId
@@ -75,13 +100,32 @@ public record MemoryWriteResult(Status status,
         };
     }
 
+    /** 放行但字面很像的旧条目：让用户知道有这回事，需要合并时自己动手。 */
+    private String describeSimilarAllowed() {
+        if (similarAllowed.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder("\n  ℹ️ 与下面这些条目字面相似，但判断不是同一事实，已照常写入：\n");
+        for (MemoryEntry existing : similarAllowed) {
+            sb.append("    - ").append(existing.getId()).append(": ").append(existing.getContent()).append("\n");
+        }
+        sb.append("    如需合并：/memory replace ").append(similarAllowed.get(0).getId())
+                .append(" ").append(entry == null ? "" : entry.getContent());
+        return sb.toString();
+    }
+
     private String describeConflict(String incoming) {
         StringBuilder sb = new StringBuilder("⚠️ 未写入：新内容与已有长期记忆高度相似但不一致，可能是同一事实的新旧版本。\n");
         for (MemoryEntry existing : conflicts) {
             sb.append("  已有 ").append(existing.getId())
                     .append("（写入 ").append(date(existing.getTimestamp()))
                     .append("，最后核实 ").append(date(existing.getLastVerifiedAt())).append("）: ")
-                    .append(existing.getContent()).append("\n");
+                    .append(existing.getContent());
+            String reason = conflictReasons.get(existing.getId());
+            if (reason != null && !reason.isBlank()) {
+                sb.append("\n    判断理由: ").append(reason);
+            }
+            sb.append("\n");
         }
         sb.append("  新的: ").append(incoming).append("\n");
         MemoryEntry first = conflicts.isEmpty() ? null : conflicts.get(0);

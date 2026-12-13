@@ -25,6 +25,7 @@ final class CliCommandParser {
         MEMORY_SAVE,
         MEMORY_VERIFY,
         MEMORY_REPLACE,
+        MEMORY_REINDEX,
         INDEX_CODE,
         SEARCH_CODE,
         GRAPH_QUERY,
@@ -158,6 +159,10 @@ final class CliCommandParser {
 
         if (trimmed.equalsIgnoreCase("/memory") || trimmed.equalsIgnoreCase("/mem")) {
             return new ParsedCommand(CommandType.MEMORY_STATUS, null);
+        }
+
+        if (trimmed.equalsIgnoreCase("/memory reindex") || trimmed.equalsIgnoreCase("/mem reindex")) {
+            return new ParsedCommand(CommandType.MEMORY_REINDEX, null);
         }
 
         if (trimmed.equalsIgnoreCase("/memory clear") || trimmed.equalsIgnoreCase("/mem clear")) {
